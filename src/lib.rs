@@ -33,9 +33,9 @@ use std::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use cache_line_size::CacheAligned;
 
-struct BipBuffer {
+struct BipBuffer<T: Sized + Send + Sync> {
     sequestered: Box<dyn std::any::Any>,
-    buf: *mut u8,
+    buf: *mut T,
     len: usize,
     read: CacheAligned<AtomicUsize>,
     write: CacheAligned<AtomicUsize>,
@@ -56,25 +56,25 @@ impl BipBuffer {
 /// Represents the send side of the single-producer single-consumer circular buffer.
 ///
 /// `BipBufferWriter` is `Send` so you can move it to the sender thread.
-pub struct BipBufferWriter {
-    buffer: Arc<BipBuffer>,
+pub struct BipBufferWriter<T: Sized + Send + Sync> {
+    buffer: Arc<BipBuffer<T>>,
     write: usize,
     last: usize,
 }
 
-unsafe impl Send for BipBufferWriter {}
+unsafe impl<T: Sized + Send + Sync> Send for BipBufferWriter<T> {}
 
 /// Represents the receive side of the single-producer single-consumer circular buffer.
 ///
 /// `BipBufferReader` is `Send` so you can move it to the receiver thread.
-pub struct BipBufferReader {
-    buffer: Arc<BipBuffer>,
+pub struct BipBufferReader<T: Sized + Send + Sync> {
+    buffer: Arc<BipBuffer<T>>,
     read: usize,
     priv_write: usize,
     priv_last: usize,
 }
 
-unsafe impl Send for BipBufferReader {}
+unsafe impl<T: Sized + Send + Sync> Send for BipBufferReader<T> {}
 
 /// Creates a new `BipBufferWriter`/`BipBufferReader` pair using the provided underlying storage.
 ///
@@ -86,7 +86,7 @@ unsafe impl Send for BipBufferReader {}
 /// This method takes ownership of the storage which can be recovered with `try_unwrap` on
 /// `BipBufferWriter` or `BipBufferReader`. If both sides of the channel have been dropped
 /// (not using `try_unwrap`), the storage is dropped.
-pub fn bip_buffer_from<B: std::ops::DerefMut<Target=[u8]>+'static>(from: B) -> (BipBufferWriter, BipBufferReader) {
+pub fn bip_buffer_from<T: Sized + Send + Sync, B: std::ops::DerefMut<Target=[T]>+'static>(from: B) -> (BipBufferWriter<T>, BipBufferReader<T>) {
     let mut sequestered = Box::new(from);
     let len = sequestered.len();
     let buf = sequestered.as_mut_ptr();
@@ -120,13 +120,13 @@ pub fn bip_buffer_from<B: std::ops::DerefMut<Target=[u8]>+'static>(from: B) -> (
 ///
 /// `BipBufferWriter` and `BipBufferReader` represent the send and receive side of the
 /// single-producer single-consumer queue respectively.
-pub fn bip_buffer_with_len(len: usize) -> (BipBufferWriter, BipBufferReader) {
-    bip_buffer_from(vec![0u8; len].into_boxed_slice())
+pub fn bip_buffer_with_len<T: Sized + Send + Sync + Default + Clone + 'static>(len: usize) -> (BipBufferWriter<T>, BipBufferReader<T>) {
+    bip_buffer_from(vec![T::default(); len].into_boxed_slice())
 }
 
-impl BipBuffer {
+impl<T: Sized + Send + Sync> BipBuffer<T> {
     // NOTE: Panics if B is not the type of the underlying storage.
-    fn into_inner<B: std::ops::DerefMut<Target=[u8]>+'static>(self) -> B {
+    fn into_inner<B: std::ops::DerefMut<Target=[T]>+'static>(self) -> B {
         let BipBuffer { sequestered, .. } = self;
         *sequestered.downcast::<B>().expect("incorrect underlying type")
     }
@@ -139,7 +139,7 @@ struct PendingReservation {
     wraparound: bool,
 }
 
-impl BipBufferWriter {
+impl<T: Sized + Send + Sync> BipBufferWriter<T> {
     fn reserve_core(&self, len: usize) -> Option<PendingReservation> {
         assert!(len > 0);
         let read = self.buffer.read.0.load(Ordering::Acquire);
@@ -150,27 +150,23 @@ impl BipBufferWriter {
                     len,
                     wraparound: false,
                 })
-            } else {
-                if read.saturating_sub(1) >= len {
-                    Some(PendingReservation {
-                        start: 0,
-                        len,
-                        wraparound: true,
-                    })
-                } else {
-                    None
-                }
-            }
-        } else {
-            if (read - self.write).saturating_sub(1) >= len {
+            } else if read.saturating_sub(1) >= len {
                 Some(PendingReservation {
-                    start: self.write,
+                    start: 0,
                     len,
-                    wraparound: false,
+                    wraparound: true,
                 })
             } else {
                 None
             }
+        } else if (read - self.write).saturating_sub(1) >= len {
+            Some(PendingReservation {
+                start: self.write,
+                len,
+                wraparound: false,
+            })
+        } else {
+            None
         }
     }
 
@@ -181,7 +177,7 @@ impl BipBufferWriter {
     /// If successful, it returns a reservation that the sender can use to write data to the buffer.
     /// Dropping the reservation signals completion of the write and makes the data available to the
     /// reader.
-    pub fn reserve(&mut self, len: usize) -> Option<BipBufferWriterReservation<'_>> {
+    pub fn reserve(&mut self, len: usize) -> Option<BipBufferWriterReservation<'_, T>> {
         let reserved = self.reserve_core(len);
         if let Some(PendingReservation { start, len, wraparound }) = reserved {
             Some(BipBufferWriterReservation { writer: self, start, len, wraparound, send_on_drop: true })
@@ -201,7 +197,7 @@ impl BipBufferWriter {
     ///
     /// If the current thread is scheduled on the same core as the receiver, busy-waiting may
     /// compete with the receiver [...]
-    pub fn spin_reserve(&mut self, len: usize) -> BipBufferWriterReservation<'_> {
+    pub fn spin_reserve(&mut self, len: usize) -> BipBufferWriterReservation<'_, T> {
         assert!(len <= self.buffer.len);
         let PendingReservation { start, len, wraparound } = loop {
             match self.reserve_core(len) {
@@ -220,7 +216,7 @@ impl BipBufferWriter {
     /// # Panic
     ///
     /// Panics if B is not the type of the underlying storage.
-    pub fn try_unwrap<B: std::ops::DerefMut<Target=[u8]>+'static>(self) -> Result<B, Self> {
+    pub fn try_unwrap<B: std::ops::DerefMut<Target=[T]>+'static>(self) -> Result<B, Self> {
         let BipBufferWriter { buffer, write, last, } = self;
         match Arc::try_unwrap(buffer) {
             Ok(b) => Ok(b.into_inner()),
@@ -265,33 +261,33 @@ impl BipBufferWriter {
 ///   // drop reservation, which sends data
 /// }).join().unwrap();
 /// ```
-pub struct BipBufferWriterReservation<'a> {
-    writer: &'a mut BipBufferWriter,
+pub struct BipBufferWriterReservation<'a, T: Sized + Send + Sync> {
+    writer: &'a mut BipBufferWriter<T>,
     start: usize,
     len: usize,
     wraparound: bool,
     send_on_drop: bool,
 }
 
-impl<'a> core::ops::Deref for BipBufferWriterReservation<'a> {
-    type Target = [u8];
+impl<'a, T: Sized + Send + Sync> core::ops::Deref for BipBufferWriterReservation<'a, T> {
+    type Target = [T];
 
-    fn deref(&self) -> &[u8] {
+    fn deref(&self) -> &[T] {
         unsafe {
             core::slice::from_raw_parts(self.writer.buffer.buf.add(self.start), self.len)
         }
     }
 }
 
-impl<'a> core::ops::DerefMut for BipBufferWriterReservation<'a> {
-    fn deref_mut(&mut self) -> &mut [u8] {
+impl<'a, T: Sized + Send + Sync> core::ops::DerefMut for BipBufferWriterReservation<'a, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
         unsafe {
             core::slice::from_raw_parts_mut(self.writer.buffer.buf.add(self.start), self.len)
         }
     }
 }
 
-impl<'a> core::ops::Drop for BipBufferWriterReservation<'a> {
+impl<'a, T: Sized + Send + Sync> core::ops::Drop for BipBufferWriterReservation<'a, T> {
     fn drop(&mut self) {
         if self.send_on_drop {
             self.send_internal();
@@ -299,7 +295,7 @@ impl<'a> core::ops::Drop for BipBufferWriterReservation<'a> {
     }
 }
 
-impl<'a> BipBufferWriterReservation<'a> {
+impl<'a, T: Sized + Send + Sync> BipBufferWriterReservation<'a, T> {
     fn send_internal(&mut self) {
         if self.len > 0 {
             if self.wraparound {
@@ -318,7 +314,7 @@ impl<'a> BipBufferWriterReservation<'a> {
         }
     }
 
-    /// Disable auto-sending on `drop`. 
+    /// Disable auto-sending on `drop`.
     ///
     /// This changes this reservation to not mark the content as ready for the reader when the
     /// reservation is dropped. After `set_manual_send` has been called, the writer needs to
@@ -371,12 +367,12 @@ impl<'a> BipBufferWriterReservation<'a> {
     }
 }
 
-impl BipBufferReader {
+impl<T: Sized + Send + Sync> BipBufferReader<T> {
     /// Returns a mutable reference to a slice that contains the data written by the writer and not
     /// yet consumed by the reader. This is the receiving end of the circular buffer.
     ///
     /// The caller is free to mutate the data in this slice.
-    pub fn valid(&mut self) -> &mut [u8] {
+    pub fn valid(&mut self) -> &mut [T] {
         #[cfg(feature = "debug")]
         eprintln!("???{}", self.buffer.dbg_info());
         self.priv_write = self.buffer.write.0.load(Ordering::Acquire);
@@ -431,7 +427,7 @@ impl BipBufferReader {
     /// # Panic
     ///
     /// Panics if B is not the type of the underlying storage.
-    pub fn try_unwrap<B: std::ops::DerefMut<Target=[u8]>+'static>(self) -> Result<B, Self> {
+    pub fn try_unwrap<B: std::ops::DerefMut<Target=[T]>+'static>(self) -> Result<B, Self> {
         let BipBufferReader { buffer, read, priv_write, priv_last, } = self;
         match Arc::try_unwrap(buffer) {
             Ok(b) => Ok(b.into_inner()),
@@ -615,7 +611,7 @@ mod tests {
 
     #[test]
     fn truncate_reserved_buffer_to_zero() {
-        // 25 intentionally multiple of message length 
+        // 25 intentionally multiple of message length
         let (mut writer, mut reader) = bip_buffer_from(vec![0u8; 25].into_boxed_slice());
         let sender = std::thread::spawn(move || {
             for _round in 0..1024 {
@@ -645,8 +641,238 @@ mod tests {
 
     #[test]
     fn set_manual_send_of_reservation() {
-        // 25 intentionally multiple of message length 
+        // 25 intentionally multiple of message length
         let (mut writer, mut reader) = bip_buffer_from(vec![0u8; 25].into_boxed_slice());
+        let sender = std::thread::spawn(move || {
+            for _round in 0..1024 {
+                for i in 0..128 {
+                    let mut reservation = writer.spin_reserve(5);
+                    reservation.set_manual_send();
+                    reservation.copy_from_slice(&[10, 11, 12, 13, i]);
+                    if i % 2 != 0 {
+                        reservation.send();
+                    }
+                }
+            }
+        });
+        let receiver = std::thread::spawn(move || {
+            for _round in 0..1024 {
+                for i in 0..128 {
+                    if i % 2 != 0 {
+                        while reader.valid().len() < 5 {}
+                        assert_eq!(&reader.valid()[..5], &[10, 11, 12, 13, i]);
+                        reader.consume(5);
+                    }
+                }
+            }
+        });
+        sender.join().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn basic_u64() {
+        for i in 0..128 {
+            let (mut writer, mut reader) = bip_buffer_from(vec![0u64; 16].into_boxed_slice());
+            let sender = std::thread::spawn(move || {
+                writer.reserve(8).as_mut().expect("reserve").copy_from_slice(&[10, 11, 12, 13, 14, 15, 16, i]);
+            });
+            let receiver = std::thread::spawn(move || {
+                while reader.valid().len() < 8 {}
+                assert_eq!(reader.valid(), &[10, 11, 12, 13, 14, 15, 16, i]);
+                reader.consume(8);
+            });
+            sender.join().unwrap();
+            receiver.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn spsc_u64() {
+        let (mut writer, mut reader) = bip_buffer_from(vec![0u64; 256].into_boxed_slice());
+        let sender = std::thread::spawn(move || {
+            for i in 0..128 {
+                writer.spin_reserve(8).copy_from_slice(&[10, 11, 12, 13, 14, 15, 16, i]);
+            }
+        });
+        let receiver = std::thread::spawn(move || {
+            for i in 0..128 {
+                while reader.valid().len() < 8 {}
+                assert_eq!(&reader.valid()[..8], &[10, 11, 12, 13, 14, 15, 16, i]);
+                reader.consume(8);
+            }
+        });
+        sender.join().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn provided_storage_u64() {
+        let storage = vec![0u64; 256].into_boxed_slice();
+        let (mut writer, mut reader) = bip_buffer_from(storage);
+        let sender = std::thread::spawn(move || {
+            writer.spin_reserve(8).copy_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17]);
+        });
+        let receiver = std::thread::spawn(move || {
+            while reader.valid().len() < 8 {}
+            reader.consume(8);
+            reader
+        });
+        sender.join().unwrap();
+        let reader = receiver.join().unwrap();
+        let _: Box<[u64]> = reader.try_unwrap().map_err(|_| ()).expect("failed to recover storage");
+    }
+
+    #[test]
+    #[should_panic]
+    fn provided_storage_wrong_type_u64() {
+        let storage = vec![0u64; 256].into_boxed_slice();
+        let (writer, reader) = bip_buffer_from(storage);
+        std::mem::drop(writer);
+        let _: Vec<u64> = reader.try_unwrap().map_err(|_| ()).expect("failed to recover storage");
+    }
+
+    #[test]
+    fn provided_storage_still_alive_u64() {
+        let storage = vec![0u64; 256].into_boxed_slice();
+        let (writer, reader) = bip_buffer_from(storage);
+        let result: Result<Box<[u64]>, _> = reader.try_unwrap();
+        assert!(result.is_err());
+        std::mem::drop(writer);
+    }
+
+    #[test]
+    fn static_prime_length_64() {
+        const MSG_LENGTH: u8 = 17; // intentionally prime
+        let (mut writer, mut reader) = bip_buffer_from(vec![128u64; 64].into_boxed_slice());
+        let sender = std::thread::spawn(move || {
+            let mut msg = [0u64; MSG_LENGTH as usize];
+            for _ in 0..1024 {
+                for i in 0..128u64 {
+                    &mut msg[..].copy_from_slice(&[i; MSG_LENGTH as usize][..]);
+                    msg[i as usize % (MSG_LENGTH as usize)] = 0;
+                    writer.spin_reserve(MSG_LENGTH as usize).copy_from_slice(&msg[..]);
+                }
+            }
+        });
+        let receiver = std::thread::spawn(move || {
+            let mut msg = [0u64; MSG_LENGTH as usize];
+            for _ in 0..1024 {
+                for i in 0..128u64 {
+                    &mut msg[..].copy_from_slice(&[i; MSG_LENGTH as usize][..]);
+                    msg[i as usize % (MSG_LENGTH as usize)] = 0;
+                    while reader.valid().len() < (MSG_LENGTH as usize) {}
+                    assert_eq!(&reader.valid()[..MSG_LENGTH as usize], &msg[..]);
+                    assert!(reader.consume(MSG_LENGTH as usize));
+                }
+            }
+        });
+        sender.join().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn random_length_u64() {
+        use rand::Rng;
+
+        const MAX_LENGTH: usize = 127;
+        let (mut writer, mut reader) = bip_buffer_from(vec![0u64; 1024]);
+        let sender = std::thread::spawn(move || {
+            let mut rng = rand::thread_rng();
+            let mut msg = [0u64; MAX_LENGTH];
+            for _ in 0..1024 {
+                for round in 0..128u64 {
+                    let length: u64 = rng.gen_range(1, MAX_LENGTH as u64);
+                    msg[0] = length;
+                    for i in 1..length {
+                        msg[i as usize] = round;
+                    }
+                    writer.spin_reserve(length as usize).copy_from_slice(&msg[..length as usize]);
+                }
+            }
+        });
+        let receiver = std::thread::spawn(move || {
+            let mut msg = [0u64; MAX_LENGTH];
+            for _ in 0..1024 {
+                for round in 0..128u64 {
+                    let msg_len = loop {
+                        let valid = reader.valid();
+                        if valid.len() < 1 { continue; }
+                        break valid[0] as usize;
+                    };
+                    let recv_msg = loop {
+                        let valid = reader.valid();
+                        if valid.len() < msg_len { continue; }
+                        break valid;
+                    };
+                    msg[0] = msg_len as u64;
+                    for i in 1..msg_len {
+                        msg[i as usize] = round;
+                    }
+                    assert_eq!(&recv_msg[..msg_len], &msg[..msg_len]);
+                    assert!(reader.consume(msg_len as usize));
+                }
+            }
+        });
+        sender.join().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn truncate_reserved_buffer_u64() {
+        let (mut writer, mut reader) = bip_buffer_from(vec![0u64; 256].into_boxed_slice());
+        let sender = std::thread::spawn(move || {
+            for i in 0..128 {
+                let mut reservation = writer.spin_reserve(8);
+                reservation[..5].copy_from_slice(&[10, 11, 12, 13, i]);
+                reservation.truncate(5);
+            }
+        });
+        let receiver = std::thread::spawn(move || {
+            for i in 0..128 {
+                while reader.valid().len() < 5 {}
+                assert_eq!(&reader.valid()[..5], &[10, 11, 12, 13, i]);
+                reader.consume(5);
+            }
+        });
+        sender.join().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn truncate_reserved_buffer_to_zero_u64() {
+        // 25 intentionally multiple of message length
+        let (mut writer, mut reader) = bip_buffer_from(vec![0u64; 25].into_boxed_slice());
+        let sender = std::thread::spawn(move || {
+            for _round in 0..1024 {
+                for i in 0..128 {
+                    let mut reservation = writer.spin_reserve(5);
+                    reservation.copy_from_slice(&[10, 11, 12, 13, i]);
+                    if i % 2 == 0 {
+                        reservation.cancel();
+                    }
+                }
+            }
+        });
+        let receiver = std::thread::spawn(move || {
+            for _round in 0..1024 {
+                for i in 0..128 {
+                    if i % 2 != 0 {
+                        while reader.valid().len() < 5 {}
+                        assert_eq!(&reader.valid()[..5], &[10, 11, 12, 13, i]);
+                        reader.consume(5);
+                    }
+                }
+            }
+        });
+        sender.join().unwrap();
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn set_manual_send_of_reservation_u64() {
+        // 25 intentionally multiple of message length
+        let (mut writer, mut reader) = bip_buffer_from(vec![0u64; 25].into_boxed_slice());
         let sender = std::thread::spawn(move || {
             for _round in 0..1024 {
                 for i in 0..128 {
