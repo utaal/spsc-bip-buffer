@@ -35,7 +35,7 @@ use cache_line_size::CacheAligned;
 
 struct BipBuffer {
     sequestered: Box<dyn std::any::Any>,
-    buf: *mut u8,
+    #[cfg(feature = "debug")]
     len: usize,
     read: CacheAligned<AtomicUsize>,
     write: CacheAligned<AtomicUsize>,
@@ -58,8 +58,11 @@ impl BipBuffer {
 /// `BipBufferWriter` is `Send` so you can move it to the sender thread.
 pub struct BipBufferWriter {
     buffer: Arc<BipBuffer>,
+    buf: *mut u8,
+    len: usize,
     write: usize,
     last: usize,
+    priv_read: usize,
 }
 
 unsafe impl Send for BipBufferWriter {}
@@ -69,6 +72,7 @@ unsafe impl Send for BipBufferWriter {}
 /// `BipBufferReader` is `Send` so you can move it to the receiver thread.
 pub struct BipBufferReader {
     buffer: Arc<BipBuffer>,
+    buf: *mut u8,
     read: usize,
     priv_write: usize,
     priv_last: usize,
@@ -93,7 +97,7 @@ pub fn bip_buffer_from<B: std::ops::DerefMut<Target=[u8]>+'static>(from: B) -> (
 
     let buffer = Arc::new(BipBuffer {
         sequestered,
-        buf,
+        #[cfg(feature = "debug")]
         len,
         read: CacheAligned(AtomicUsize::new(0)),
         write: CacheAligned(AtomicUsize::new(0)),
@@ -103,11 +107,15 @@ pub fn bip_buffer_from<B: std::ops::DerefMut<Target=[u8]>+'static>(from: B) -> (
     (
         BipBufferWriter {
             buffer: buffer.clone(),
+            buf,
+            len,
             write: 0,
             last: len,
+            priv_read: 0,
         },
         BipBufferReader {
             buffer,
+            buf,
             read: 0,
             priv_write: 0,
             priv_last: len,
@@ -140,38 +148,43 @@ struct PendingReservation {
 }
 
 impl BipBufferWriter {
-    fn reserve_core(&self, len: usize) -> Option<PendingReservation> {
-        assert!(len > 0);
-        let read = self.buffer.read.0.load(Ordering::Acquire);
+    #[inline(always)]
+    fn try_reserve_with_read(&self, read: usize, len: usize) -> Option<PendingReservation> {
         if self.write >= read {
-            if self.buffer.len.saturating_sub(self.write) >= len {
+            if self.len.saturating_sub(self.write) >= len {
                 Some(PendingReservation {
                     start: self.write,
                     len,
                     wraparound: false,
                 })
-            } else {
-                if read.saturating_sub(1) >= len {
-                    Some(PendingReservation {
-                        start: 0,
-                        len,
-                        wraparound: true,
-                    })
-                } else {
-                    None
-                }
-            }
-        } else {
-            if (read - self.write).saturating_sub(1) >= len {
+            } else if read.saturating_sub(1) >= len {
                 Some(PendingReservation {
-                    start: self.write,
+                    start: 0,
                     len,
-                    wraparound: false,
+                    wraparound: true,
                 })
             } else {
                 None
             }
+        } else if (read - self.write).saturating_sub(1) >= len {
+            Some(PendingReservation {
+                start: self.write,
+                len,
+                wraparound: false,
+            })
+        } else {
+            None
         }
+    }
+
+    #[inline]
+    fn reserve_core(&mut self, len: usize) -> Option<PendingReservation> {
+        assert!(len > 0);
+        if let Some(res) = self.try_reserve_with_read(self.priv_read, len) {
+            return Some(res);
+        }
+        self.priv_read = self.buffer.read.0.load(Ordering::Acquire);
+        self.try_reserve_with_read(self.priv_read, len)
     }
 
     /// Attempt to reserve the requested number of bytes. If no contiguous `len` bytes are available
@@ -181,6 +194,7 @@ impl BipBufferWriter {
     /// If successful, it returns a reservation that the sender can use to write data to the buffer.
     /// Dropping the reservation signals completion of the write and makes the data available to the
     /// reader.
+    #[inline]
     pub fn reserve(&mut self, len: usize) -> Option<BipBufferWriterReservation<'_>> {
         let reserved = self.reserve_core(len);
         if let Some(PendingReservation { start, len, wraparound }) = reserved {
@@ -201,13 +215,18 @@ impl BipBufferWriter {
     ///
     /// If the current thread is scheduled on the same core as the receiver, busy-waiting may
     /// compete with the receiver [...]
+    #[inline]
     pub fn spin_reserve(&mut self, len: usize) -> BipBufferWriterReservation<'_> {
-        assert!(len <= self.buffer.len);
+        assert!(len > 0 && len <= self.len);
         let PendingReservation { start, len, wraparound } = loop {
-            match self.reserve_core(len) {
-                None => continue,
-                Some(r) => break r,
+            if let Some(r) = self.try_reserve_with_read(self.priv_read, len) {
+                break r;
             }
+            self.priv_read = self.buffer.read.0.load(Ordering::Acquire);
+            if let Some(r) = self.try_reserve_with_read(self.priv_read, len) {
+                break r;
+            }
+            core::hint::spin_loop();
         };
         BipBufferWriterReservation { writer: self, start, len, wraparound, send_on_drop: true }
     }
@@ -221,10 +240,10 @@ impl BipBufferWriter {
     ///
     /// Panics if B is not the type of the underlying storage.
     pub fn try_unwrap<B: std::ops::DerefMut<Target=[u8]>+'static>(self) -> Result<B, Self> {
-        let BipBufferWriter { buffer, write, last, } = self;
+        let BipBufferWriter { buffer, buf, len, write, last, priv_read } = self;
         match Arc::try_unwrap(buffer) {
             Ok(b) => Ok(b.into_inner()),
-            Err(buffer) => Err(BipBufferWriter { buffer, write, last, }),
+            Err(buffer) => Err(BipBufferWriter { buffer, buf, len, write, last, priv_read }),
         }
     }
 }
@@ -276,22 +295,25 @@ pub struct BipBufferWriterReservation<'a> {
 impl<'a> core::ops::Deref for BipBufferWriterReservation<'a> {
     type Target = [u8];
 
+    #[inline]
     fn deref(&self) -> &[u8] {
         unsafe {
-            core::slice::from_raw_parts(self.writer.buffer.buf.add(self.start), self.len)
+            core::slice::from_raw_parts(self.writer.buf.add(self.start), self.len)
         }
     }
 }
 
 impl<'a> core::ops::DerefMut for BipBufferWriterReservation<'a> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
         unsafe {
-            core::slice::from_raw_parts_mut(self.writer.buffer.buf.add(self.start), self.len)
+            core::slice::from_raw_parts_mut(self.writer.buf.add(self.start), self.len)
         }
     }
 }
 
 impl<'a> core::ops::Drop for BipBufferWriterReservation<'a> {
+    #[inline]
     fn drop(&mut self) {
         if self.send_on_drop {
             self.send_internal();
@@ -300,6 +322,7 @@ impl<'a> core::ops::Drop for BipBufferWriterReservation<'a> {
 }
 
 impl<'a> BipBufferWriterReservation<'a> {
+    #[inline]
     fn send_internal(&mut self) {
         if self.len > 0 {
             if self.wraparound {
@@ -338,12 +361,14 @@ impl<'a> BipBufferWriterReservation<'a> {
     ///   // no data sent on drop of `reservation`
     /// }).join().unwrap();
     /// ```
+    #[inline]
     pub fn set_manual_send(&mut self) {
         self.send_on_drop = false;
     }
 
     /// Calling `send` (or simply dropping the reservation) marks the end of the write and informs
     /// the reader that the data in this slice can now be read.
+    #[inline]
     pub fn send(mut self) {
         self.send_on_drop = true;
         std::mem::drop(self);
@@ -355,6 +380,7 @@ impl<'a> BipBufferWriterReservation<'a> {
     /// the actual message to the reservation buffer (possibly through the `Write` trait)
     /// and then truncate the reservation to the actual message length written.
     /// This ensures that only valid bytes are sent on `drop`.
+    #[inline]
     pub fn truncate(&mut self, len: usize) {
         assert!(len <= self.len);
 
@@ -376,6 +402,7 @@ impl BipBufferReader {
     /// yet consumed by the reader. This is the receiving end of the circular buffer.
     ///
     /// The caller is free to mutate the data in this slice.
+    #[inline]
     pub fn valid(&mut self) -> &mut [u8] {
         #[cfg(feature = "debug")]
         eprintln!("???{}", self.buffer.dbg_info());
@@ -383,16 +410,18 @@ impl BipBufferReader {
 
         if self.priv_write >= self.read {
             unsafe {
-                core::slice::from_raw_parts_mut(self.buffer.buf.add(self.read), self.priv_write - self.read)
+                core::slice::from_raw_parts_mut(self.buf.add(self.read), self.priv_write - self.read)
             }
         } else {
             self.priv_last = self.buffer.last.0.load(Ordering::Relaxed);
             if self.read == self.priv_last {
                 self.read = 0;
-                return self.valid();
+                return unsafe {
+                    core::slice::from_raw_parts_mut(self.buf, self.priv_write)
+                };
             }
             unsafe {
-                core::slice::from_raw_parts_mut(self.buffer.buf.add(self.read), self.priv_last - self.read)
+                core::slice::from_raw_parts_mut(self.buf.add(self.read), self.priv_last - self.read)
             }
         }
     }
@@ -400,6 +429,7 @@ impl BipBufferReader {
     /// Consumes the first `len` bytes in `valid`. This marks them as read and they won't be
     /// included in the slice returned by the next invocation of `valid`. This is used to
     /// communicate the reader's progress and free buffer space for future writes.
+    #[inline]
     pub fn consume(&mut self, len: usize) -> bool {
         if self.priv_write >= self.read {
             if len <= self.priv_write - self.read {
@@ -432,10 +462,10 @@ impl BipBufferReader {
     ///
     /// Panics if B is not the type of the underlying storage.
     pub fn try_unwrap<B: std::ops::DerefMut<Target=[u8]>+'static>(self) -> Result<B, Self> {
-        let BipBufferReader { buffer, read, priv_write, priv_last, } = self;
+        let BipBufferReader { buffer, buf, read, priv_write, priv_last, } = self;
         match Arc::try_unwrap(buffer) {
             Ok(b) => Ok(b.into_inner()),
-            Err(buffer) => Err(BipBufferReader { buffer, read, priv_write, priv_last, }),
+            Err(buffer) => Err(BipBufferReader { buffer, buf, read, priv_write, priv_last, }),
         }
     }
 }
@@ -672,5 +702,30 @@ mod tests {
         });
         sender.join().unwrap();
         receiver.join().unwrap();
+    }
+
+    #[test]
+    fn cached_read_wraparound_and_exact_boundary() {
+        let (mut writer, mut reader) = bip_buffer_from(vec![0u8; 16].into_boxed_slice());
+
+        // Fill 10 bytes, reader consumes all 10 so read == write == 10.
+        writer.reserve(10).unwrap().copy_from_slice(&[1; 10]);
+        assert_eq!(reader.valid(), &[1; 10]);
+        assert!(reader.consume(10));
+
+        // 6 bytes remain at tail; requesting 9 must refresh cached read (10),
+        // see read - 1 == 9 >= 9, and wrap to [0..9).
+        writer.reserve(9).unwrap().copy_from_slice(&[2; 9]);
+        // At this point reader.read == 10 == last and write == 9 < read.
+        // valid() must wrap reader.read to 0 and immediately expose [0..9).
+        assert_eq!(reader.valid(), &[2; 9]);
+        // Buffer is now full for another 1-byte write until reader consumes.
+        assert!(writer.reserve(1).is_none());
+        assert!(reader.consume(9));
+
+        // After reader advances to 9, writer should see 16 - 9 == 7 bytes at tail.
+        writer.reserve(7).unwrap().copy_from_slice(&[3; 7]);
+        assert_eq!(reader.valid(), &[3; 7]);
+        assert!(reader.consume(7));
     }
 }
