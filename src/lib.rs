@@ -34,7 +34,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use cache_line_size::CacheAligned;
 
 struct BipBuffer {
-    sequestered: Box<dyn std::any::Any>,
+    // Dropped (or returned by `try_unwrap`) on whichever thread releases the last handle.
+    sequestered: Box<dyn std::any::Any + Send>,
     buf: *mut u8,
     len: usize,
     read: CacheAligned<AtomicUsize>,
@@ -86,7 +87,11 @@ unsafe impl Send for BipBufferReader {}
 /// This method takes ownership of the storage which can be recovered with `try_unwrap` on
 /// `BipBufferWriter` or `BipBufferReader`. If both sides of the channel have been dropped
 /// (not using `try_unwrap`), the storage is dropped.
-pub fn bip_buffer_from<B: std::ops::DerefMut<Target=[u8]>+'static>(from: B) -> (BipBufferWriter, BipBufferReader) {
+///
+/// The storage must be `Send`.
+// The storage must be `Send`, because it is dropped or returned by `try_unwrap` on whichever
+// thread releases the last of the two handles.
+pub fn bip_buffer_from<B: std::ops::DerefMut<Target=[u8]>+Send+'static>(from: B) -> (BipBufferWriter, BipBufferReader) {
     let mut sequestered = Box::new(from);
     let len = sequestered.len();
     let buf = sequestered.as_mut_ptr();
